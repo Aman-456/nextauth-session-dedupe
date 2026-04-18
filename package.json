@@ -1,0 +1,91 @@
+{
+	"name": "nextauth-session-dedupe",
+	"version": "0.1.0",
+	"description": "Drop-in fix for NextAuth v5 / Auth.js firing duplicate GET /api/auth/session requests on every page load. Dedupes at the fetch layer with a short TTL cache and in-flight promise coalescing.",
+	"keywords": [
+		"nextauth",
+		"next-auth",
+		"authjs",
+		"auth.js",
+		"session",
+		"dedupe",
+		"cache",
+		"fetch",
+		"broadcastchannel",
+		"performance",
+		"request-coalescing"
+	],
+	"homepage": "https://github.com/Aman-456/nextauth-session-dedupe#readme",
+	"bugs": {
+		"url": "https://github.com/Aman-456/nextauth-session-dedupe/issues"
+	},
+	"repository": {
+		"type": "git",
+		"url": "git+https://github.com/Aman-456/nextauth-session-dedupe.git"
+	},
+	"license": "MIT",
+	"author": {
+		"name": "Aman Ullah",
+		"url": "https://github.com/Aman-456"
+	},
+	"sideEffects": [
+		"./dist/auto.js",
+		"./dist/auto.cjs"
+	],
+	"type": "module",
+	"main": "./dist/index.cjs",
+	"module": "./dist/index.js",
+	"types": "./dist/index.d.ts",
+	"exports": {
+		".": {
+			"import": {
+				"types": "./dist/index.d.ts",
+				"default": "./dist/index.js"
+			},
+			"require": {
+				"types": "./dist/index.d.cts",
+				"default": "./dist/index.cjs"
+			}
+		},
+		"./auto": {
+			"import": {
+				"types": "./dist/auto.d.ts",
+				"default": "./dist/auto.js"
+			},
+			"require": {
+				"types": "./dist/auto.d.cts",
+				"default": "./dist/auto.cjs"
+			}
+		},
+		"./package.json": "./package.json"
+	},
+	"files": [
+		"dist",
+		"README.md",
+		"LICENSE",
+		"CHANGELOG.md"
+	],
+	"scripts": {
+		"build": "tsup",
+		"dev": "tsup --watch",
+		"typecheck": "tsc --noEmit",
+		"test": "vitest run",
+		"test:watch": "vitest",
+		"prepublishOnly": "npm run typecheck && npm run test && npm run build",
+		"release": "changeset publish"
+	},
+	"engines": {
+		"node": ">=18"
+	},
+	"devDependencies": {
+		"@changesets/cli": "^2.27.9",
+		"@types/node": "^20.14.12",
+		"jsdom": "^24.1.1",
+		"tsup": "^8.2.3",
+		"typescript": "^5.5.4",
+		"vitest": "^2.0.5"
+	},
+	"publishConfig": {
+		"access": "public"
+	}
+}

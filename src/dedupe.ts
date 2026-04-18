@@ -1,0 +1,507 @@
+/**
+ * Short-lived client-side cache + in-flight coalescing for the NextAuth v5 /
+ * Auth.js session endpoint.
+ *
+ * ## The problem
+ *
+ * NextAuth v5 fires two `GET /api/auth/session` requests on every initial page
+ * load:
+ *
+ *   1. `SessionProvider` mounts and calls its internal `_getSession()`, which
+ *      issues the first fetch.
+ *   2. When that fetch resolves, `getSession()` posts a message on a fresh
+ *      `BroadcastChannel("next-auth")`. The channel that `SessionProvider`
+ *      listens on is a separate instance, so the message delivers into the
+ *      SAME tab and triggers a redundant second fetch a few milliseconds
+ *      later.
+ *
+ * ## What this does
+ *
+ * Rather than patch NextAuth internals (`__NEXTAUTH._getSession`), this
+ * library dedupes at the stable `window.fetch` layer:
+ *
+ *   - Any concurrent in-flight request for the session path coalesces onto a
+ *     single network call. Each caller gets their own `.clone()` of the
+ *     response so they can read the body independently.
+ *   - After a successful response, the body is buffered in memory for a
+ *     short TTL (default: 1.5 s). Any subsequent request to the same path
+ *     within the TTL is answered from that buffer with zero network cost.
+ *
+ * ## Edge cases handled
+ *
+ *   - **AbortSignal isolation.** One caller aborting never cancels the shared
+ *     upstream network request or affects other joined callers. Each caller's
+ *     returned promise respects only its own signal.
+ *   - **Cross-origin endpoints.** Pass an absolute URL in `path` (e.g.
+ *     `"https://auth.example.com/api/auth/session"`) to dedupe a session
+ *     endpoint on a different origin.
+ *   - **Custom routing.** Pass a `match` function for anything the default
+ *     `endsWith` matcher can't express.
+ *   - **Explicit cache bypass.** A request with `cache: "no-store"`,
+ *     `"reload"`, or `"no-cache"` (or a `Cache-Control: no-cache/no-store`
+ *     header) skips the dedupe entirely and hits the network.
+ *   - **Already-aborted signal.** Rejects immediately, matching native
+ *     `fetch` behavior.
+ *   - **SSR / Node.** Every entry point is guarded by `typeof window !==
+ *     "undefined"`; `globalThis.fetch` on the server is never touched.
+ *
+ * ## Why this is safe
+ *
+ *   - `fetch` is a web-standard API. Upgrades to NextAuth cannot rename or
+ *     remove it.
+ *   - Narrowly scoped: only requests that pass the matcher are affected.
+ *     Everything else passes through untouched.
+ *   - The TTL window is short enough that user-driven flows (sign in, sign
+ *     out, manual `update()`) happen well outside it.
+ *   - Idempotent: calling `installSessionFetchDedupe()` more than once is a
+ *     no-op that only updates options on the existing wrapper.
+ */
+
+export interface SessionMatchContext {
+	/** The fully-qualified URL of the request. */
+	url: URL;
+	/** Uppercased HTTP method. */
+	method: string;
+	/** `true` if `url.origin` matches `window.location.origin`. */
+	sameOrigin: boolean;
+}
+
+export interface SessionFetchDedupeOptions {
+	/**
+	 * URL to dedupe on. Two forms are supported:
+	 *
+	 *   - **Pathname** (default): matched against the request's pathname with
+	 *     `String.prototype.endsWith`. Same-origin only. Apps mounted under a
+	 *     `basePath` (e.g. `/my-app/api/auth/session`) match automatically.
+	 *   - **Absolute URL** (starts with `http://` or `https://`): matches
+	 *     requests whose origin equals the URL's origin and whose pathname
+	 *     ends with the URL's pathname. Use this when your auth endpoint
+	 *     lives on a different origin than the page.
+	 *
+	 * Ignored when a custom `match` function is supplied.
+	 *
+	 * @default "/api/auth/session"
+	 */
+	path?: string;
+
+	/**
+	 * Custom matcher. When provided, fully replaces the default matching
+	 * logic. Return `true` to dedupe the request, `false` to pass through.
+	 *
+	 * Non-GET requests are always passed through, even if `match` returns
+	 * `true`. Caching a non-idempotent method would be unsafe.
+	 */
+	match?: (context: SessionMatchContext) => boolean;
+
+	/**
+	 * Cache time-to-live in milliseconds. A second request that arrives within
+	 * this window after a successful response is answered from cache.
+	 *
+	 * Keep this short. Too long and you risk masking real session changes;
+	 * 1.5 s is enough to absorb the BroadcastChannel echo and any Strict Mode
+	 * double-mount without being noticeable to users.
+	 *
+	 * @default 1500
+	 */
+	ttlMs?: number;
+
+	/**
+	 * When `true`, a `console.debug` message is logged every time a request is
+	 * served from cache, joined onto an in-flight promise, or bypassed
+	 * because the caller requested fresh data.
+	 *
+	 * @default false
+	 */
+	debug?: boolean;
+}
+
+interface CachedResponse {
+	at: number;
+	body: string;
+	status: number;
+	statusText: string;
+	headers: Record<string, string>;
+}
+
+interface InstallState {
+	path: string;
+	match: ((context: SessionMatchContext) => boolean) | null;
+	ttlMs: number;
+	debug: boolean;
+	cached: CachedResponse | null;
+	inflight: Promise<Response> | null;
+	originalFetch: typeof fetch;
+}
+
+const DEFAULT_PATH = "/api/auth/session";
+const DEFAULT_TTL_MS = 1500;
+
+let state: InstallState | null = null;
+
+function headersToRecord(headers: Headers): Record<string, string> {
+	const record: Record<string, string> = {};
+	headers.forEach((value, key) => {
+		record[key] = value;
+	});
+	return record;
+}
+
+function extractUrl(input: RequestInfo | URL): string {
+	if (typeof input === "string") return input;
+	if (input instanceof URL) return input.toString();
+	return input.url;
+}
+
+function extractMethod(input: RequestInfo | URL, init?: RequestInit): string {
+	if (init?.method) return init.method.toUpperCase();
+	if (typeof Request !== "undefined" && input instanceof Request) {
+		return input.method.toUpperCase();
+	}
+	return "GET";
+}
+
+function extractSignal(
+	input: RequestInfo | URL,
+	init: RequestInit | undefined,
+): AbortSignal | undefined {
+	// init.signal takes precedence over a Request's own signal when both are
+	// provided, matching native fetch semantics.
+	if (init && "signal" in init) return init.signal ?? undefined;
+	if (typeof Request !== "undefined" && input instanceof Request) {
+		return input.signal;
+	}
+	return undefined;
+}
+
+function extractCacheMode(
+	input: RequestInfo | URL,
+	init: RequestInit | undefined,
+): RequestCache | undefined {
+	if (init?.cache) return init.cache;
+	if (typeof Request !== "undefined" && input instanceof Request) {
+		return input.cache;
+	}
+	return undefined;
+}
+
+function extractHeaders(
+	input: RequestInfo | URL,
+	init: RequestInit | undefined,
+): Headers | undefined {
+	if (init?.headers) return new Headers(init.headers);
+	if (typeof Request !== "undefined" && input instanceof Request) {
+		return input.headers;
+	}
+	return undefined;
+}
+
+function callerWantsFresh(
+	input: RequestInfo | URL,
+	init: RequestInit | undefined,
+): boolean {
+	const cacheMode = extractCacheMode(input, init);
+	if (
+		cacheMode === "no-store" ||
+		cacheMode === "reload" ||
+		cacheMode === "no-cache"
+	) {
+		return true;
+	}
+	const headers = extractHeaders(input, init);
+	if (headers) {
+		const cc = headers.get("cache-control");
+		if (cc && /\b(no-cache|no-store)\b/i.test(cc)) return true;
+	}
+	return false;
+}
+
+function matches(
+	input: RequestInfo | URL,
+	init: RequestInit | undefined,
+	installed: InstallState,
+): boolean {
+	const method = extractMethod(input, init);
+	if (method !== "GET") return false;
+
+	const raw = extractUrl(input);
+	let url: URL;
+	try {
+		url = new URL(raw, window.location.origin);
+	} catch {
+		return false;
+	}
+
+	const sameOrigin = url.origin === window.location.origin;
+	const context: SessionMatchContext = { url, method, sameOrigin };
+
+	if (installed.match) return installed.match(context);
+
+	if (/^https?:\/\//i.test(installed.path)) {
+		let pathUrl: URL;
+		try {
+			pathUrl = new URL(installed.path);
+		} catch {
+			return false;
+		}
+		return (
+			url.origin === pathUrl.origin &&
+			url.pathname.endsWith(pathUrl.pathname)
+		);
+	}
+
+	if (!sameOrigin) return false;
+	return url.pathname.endsWith(installed.path);
+}
+
+function buildResponseFromCache(entry: CachedResponse): Response {
+	return new Response(entry.body, {
+		status: entry.status,
+		statusText: entry.statusText,
+		headers: entry.headers,
+	});
+}
+
+async function captureResponse(response: Response): Promise<CachedResponse> {
+	const clone = response.clone();
+	const body = await clone.text();
+	return {
+		at: Date.now(),
+		body,
+		status: response.status,
+		statusText: response.statusText,
+		headers: headersToRecord(response.headers),
+	};
+}
+
+function makeAbortError(signal: AbortSignal): unknown {
+	const reason = (signal as { reason?: unknown }).reason;
+	if (reason !== undefined) return reason;
+	if (typeof DOMException !== "undefined") {
+		return new DOMException("The operation was aborted.", "AbortError");
+	}
+	const error = new Error("The operation was aborted.");
+	error.name = "AbortError";
+	return error;
+}
+
+function awaitWithSignal<T>(
+	promise: Promise<T>,
+	signal: AbortSignal | undefined,
+): Promise<T> {
+	if (!signal) return promise;
+	if (signal.aborted) return Promise.reject(makeAbortError(signal));
+	return new Promise<T>((resolve, reject) => {
+		const onAbort = () => {
+			reject(makeAbortError(signal));
+		};
+		signal.addEventListener("abort", onAbort, { once: true });
+		promise.then(
+			(value) => {
+				signal.removeEventListener("abort", onAbort);
+				resolve(value);
+			},
+			(error) => {
+				signal.removeEventListener("abort", onAbort);
+				reject(error);
+			},
+		);
+	});
+}
+
+/**
+ * Build a detached upstream call that is not tied to any caller's
+ * `AbortSignal`. We strip `init.signal` and, if the input is a `Request` with
+ * its own signal, rebuild a minimal request using its URL, method, and
+ * headers. The actual network request completes regardless of what any
+ * individual caller does with its own signal.
+ */
+function makeDetachedCall(
+	input: RequestInfo | URL,
+	init: RequestInit | undefined,
+): [string, RequestInit] {
+	const url = extractUrl(input);
+	const detached: RequestInit = { method: "GET" };
+
+	const headers = extractHeaders(input, init);
+	if (headers) detached.headers = headers;
+
+	const cache = extractCacheMode(input, init);
+	if (cache && cache !== "no-store" && cache !== "reload") {
+		detached.cache = cache;
+	}
+
+	if (init?.credentials) {
+		detached.credentials = init.credentials;
+	} else if (typeof Request !== "undefined" && input instanceof Request) {
+		detached.credentials = input.credentials;
+	}
+
+	if (init?.mode) {
+		detached.mode = init.mode;
+	} else if (typeof Request !== "undefined" && input instanceof Request) {
+		detached.mode = input.mode;
+	}
+
+	if (init?.redirect) {
+		detached.redirect = init.redirect;
+	} else if (typeof Request !== "undefined" && input instanceof Request) {
+		detached.redirect = input.redirect;
+	}
+
+	return [url, detached];
+}
+
+function logDebug(state: InstallState, message: string, extra: object): void {
+	if (!state.debug) return;
+	// eslint-disable-next-line no-console
+	console.debug(`[nextauth-session-dedupe] ${message}`, extra);
+}
+
+/**
+ * Install the dedupe wrapper around `window.fetch`.
+ *
+ * Safe to call at module scope in client code — a top-level install runs once
+ * per page load and is ready before any React component mounts.
+ *
+ * Returns an `uninstall` function that restores the original `fetch` and
+ * clears any cached response. Most apps never need to uninstall; the wrapper
+ * is designed to live for the page's lifetime.
+ *
+ * Calling `installSessionFetchDedupe()` a second time is a no-op that only
+ * updates `path`, `match`, `ttlMs`, and `debug` on the already-installed
+ * wrapper. It will not double-wrap `window.fetch`.
+ */
+export function installSessionFetchDedupe(
+	options: SessionFetchDedupeOptions = {},
+): () => void {
+	if (typeof window === "undefined") {
+		return () => {
+			/* no-op on the server */
+		};
+	}
+
+	const path = options.path ?? DEFAULT_PATH;
+	const ttlMs = options.ttlMs ?? DEFAULT_TTL_MS;
+	const debug = options.debug ?? false;
+	const match = options.match ?? null;
+
+	if (state) {
+		state.path = path;
+		state.match = match;
+		state.ttlMs = ttlMs;
+		state.debug = debug;
+		return createUninstaller(state);
+	}
+
+	const installed: InstallState = {
+		path,
+		match,
+		ttlMs,
+		debug,
+		cached: null,
+		inflight: null,
+		originalFetch: window.fetch.bind(window),
+	};
+	state = installed;
+
+	window.fetch = async function patchedFetch(
+		input: RequestInfo | URL,
+		init?: RequestInit,
+	): Promise<Response> {
+		if (!state || state !== installed) {
+			return installed.originalFetch(input, init);
+		}
+
+		if (!matches(input, init, state)) {
+			return state.originalFetch(input, init);
+		}
+
+		if (callerWantsFresh(input, init)) {
+			logDebug(state, "caller requested fresh; bypassing dedupe", {
+				path: state.path,
+			});
+			return state.originalFetch(input, init);
+		}
+
+		const callerSignal = extractSignal(input, init);
+		if (callerSignal?.aborted) {
+			throw makeAbortError(callerSignal);
+		}
+
+		if (state.cached && Date.now() - state.cached.at < state.ttlMs) {
+			logDebug(state, "serving cached response", {
+				path: state.path,
+				ageMs: Date.now() - state.cached.at,
+			});
+			return buildResponseFromCache(state.cached);
+		}
+
+		if (state.inflight) {
+			logDebug(state, "joining in-flight request", { path: state.path });
+			const shared = await awaitWithSignal(state.inflight, callerSignal);
+			return shared.clone();
+		}
+
+		const [upstreamUrl, upstreamInit] = makeDetachedCall(input, init);
+		const upstreamPromise = state.originalFetch(upstreamUrl, upstreamInit);
+
+		// The shared promise includes cache population so that any caller
+		// (the initiating one or a joined one) who awaits it is guaranteed
+		// the cache is populated and `inflight` is cleared by the time they
+		// see the response. The upstream network call itself is detached
+		// from every caller's AbortSignal, so individual aborts never kill
+		// the shared request.
+		const sharedPromise = upstreamPromise.then(async (response) => {
+			if (state && response.ok) {
+				try {
+					state.cached = await captureResponse(response);
+				} catch (error) {
+					// Body unreadable or already consumed; skip caching this
+					// round. Very unlikely for JSON session responses.
+					if (state.debug) {
+						// eslint-disable-next-line no-console
+						console.warn(
+							"[nextauth-session-dedupe] failed to buffer response body; skipping cache",
+							error,
+						);
+					}
+				}
+			}
+			return response;
+		});
+
+		state.inflight = sharedPromise;
+		sharedPromise
+			.catch(() => {
+				// Swallow so we don't trigger an unhandled rejection when
+				// the initiating caller has aborted and no one else joined.
+			})
+			.finally(() => {
+				if (state && state.inflight === sharedPromise) {
+					state.inflight = null;
+				}
+			});
+
+		const response = await awaitWithSignal(sharedPromise, callerSignal);
+		return response.clone();
+	};
+
+	return createUninstaller(installed);
+}
+
+function createUninstaller(installed: InstallState): () => void {
+	return function uninstall() {
+		if (state === installed && typeof window !== "undefined") {
+			window.fetch = installed.originalFetch;
+			state = null;
+		}
+	};
+}
+
+/** @internal Test-only helper to reset module state between tests. */
+export function __resetForTests(): void {
+	if (state && typeof window !== "undefined") {
+		window.fetch = state.originalFetch;
+	}
+	state = null;
+}
