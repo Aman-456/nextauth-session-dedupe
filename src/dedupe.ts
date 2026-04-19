@@ -44,6 +44,9 @@
  *     `fetch` behavior.
  *   - **SSR / Node.** Every entry point is guarded by `typeof window !==
  *     "undefined"`; `globalThis.fetch` on the server is never touched.
+ *   - **Explicit invalidation.** `clearSessionCache()` wipes the in-memory
+ *     cache (e.g. right after `signOut()` / `signIn()`) so the next read
+ *     hits the network and reflects the new auth state immediately.
  *
  * ## Why this is safe
  *
@@ -130,6 +133,14 @@ interface InstallState {
 	debug: boolean;
 	cached: CachedResponse | null;
 	inflight: Promise<Response> | null;
+	/**
+	 * Monotonic counter bumped every time `clearSessionCache()` is called.
+	 * A shared upstream call snapshots this at start time and only writes
+	 * to `cached` on resolve if it still matches — this closes the race
+	 * where a request in flight at the moment of invalidation would
+	 * otherwise repopulate the cache with stale data.
+	 */
+	cacheGeneration: number;
 	originalFetch: typeof fetch;
 }
 
@@ -254,7 +265,12 @@ function matches(
 }
 
 function buildResponseFromCache(entry: CachedResponse): Response {
-	return new Response(entry.body, {
+	// Statuses 204 and 205 forbid a body per the Fetch spec; the Response
+	// constructor throws if one is supplied. NextAuth's session endpoint
+	// always returns JSON, but users who dedupe other endpoints via
+	// `match` could legitimately hit this.
+	const nullBody = entry.status === 204 || entry.status === 205;
+	return new Response(nullBody ? null : entry.body, {
 		status: entry.status,
 		statusText: entry.statusText,
 		headers: entry.headers,
@@ -348,6 +364,21 @@ function makeDetachedCall(
 		detached.redirect = input.redirect;
 	}
 
+	// Preserve referrer / referrer-policy so auth backends that rely on
+	// them (CSRF heuristics, audit logging, referrer-gated endpoints) see
+	// the same upstream request the caller would have issued directly.
+	if (init?.referrer !== undefined) {
+		detached.referrer = init.referrer;
+	} else if (typeof Request !== "undefined" && input instanceof Request) {
+		detached.referrer = input.referrer;
+	}
+
+	if (init?.referrerPolicy) {
+		detached.referrerPolicy = init.referrerPolicy;
+	} else if (typeof Request !== "undefined" && input instanceof Request) {
+		detached.referrerPolicy = input.referrerPolicy;
+	}
+
 	return [url, detached];
 }
 
@@ -400,6 +431,7 @@ export function installSessionFetchDedupe(
 		debug,
 		cached: null,
 		inflight: null,
+		cacheGeneration: 0,
 		originalFetch: window.fetch.bind(window),
 	};
 	state = installed;
@@ -445,6 +477,12 @@ export function installSessionFetchDedupe(
 		const [upstreamUrl, upstreamInit] = makeDetachedCall(input, init);
 		const upstreamPromise = state.originalFetch(upstreamUrl, upstreamInit);
 
+		// Snapshot the generation at request-start time. If
+		// `clearSessionCache()` runs before this promise resolves, the
+		// generation bumps and we refuse to populate the cache with the
+		// now-stale response.
+		const startGeneration = state.cacheGeneration;
+
 		// The shared promise includes cache population so that any caller
 		// (the initiating one or a joined one) who awaits it is guaranteed
 		// the cache is populated and `inflight` is cleared by the time they
@@ -452,7 +490,12 @@ export function installSessionFetchDedupe(
 		// from every caller's AbortSignal, so individual aborts never kill
 		// the shared request.
 		const sharedPromise = upstreamPromise.then(async (response) => {
-			if (state && response.ok) {
+			if (
+				state &&
+				state === installed &&
+				state.cacheGeneration === startGeneration &&
+				response.ok
+			) {
 				try {
 					state.cached = await captureResponse(response);
 				} catch (error) {
@@ -496,6 +539,49 @@ function createUninstaller(installed: InstallState): () => void {
 			state = null;
 		}
 	};
+}
+
+/**
+ * Clear the in-memory session cache, without uninstalling the wrapper.
+ *
+ * The next matching request will miss the cache and hit the network. This
+ * does not abort any in-flight request; callers already joined to an
+ * in-flight upstream will still receive that response.
+ *
+ * ## When to call this
+ *
+ * Primarily right after `signOut()` (or `signIn()`), to avoid a short
+ * read-after-write window where a fresh `getSession()` could be answered
+ * from the stale authenticated response:
+ *
+ * ```ts
+ * import { signOut } from "next-auth/react";
+ * import { clearSessionCache } from "nextauth-session-dedupe";
+ *
+ * await signOut({ redirect: false });
+ * clearSessionCache();
+ * ```
+ *
+ * Without this call, the window is bounded by `ttlMs` (default 1.5 s) and
+ * is a UX inconsistency, not a security concern — the server has already
+ * revoked the session. But if your app calls `getSession()` or hits
+ * `/api/auth/session` directly right after sign-out/in, explicitly
+ * clearing the cache makes that read reflect the new state immediately.
+ *
+ * No-op on the server, or if the wrapper is not installed.
+ */
+export function clearSessionCache(): void {
+	if (typeof window === "undefined") return;
+	if (!state) return;
+	state.cached = null;
+	// Bump the generation so any request currently in flight refuses to
+	// repopulate the cache on resolve. Null out the inflight pointer so
+	// callers arriving after invalidation start a fresh upstream request
+	// rather than joining onto a soon-to-be-discarded one. Callers
+	// already joined to the old shared promise still receive its
+	// response — we just don't let it reach the cache.
+	state.cacheGeneration += 1;
+	state.inflight = null;
 }
 
 /** @internal Test-only helper to reset module state between tests. */

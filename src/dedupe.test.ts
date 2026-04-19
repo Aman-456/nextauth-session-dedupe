@@ -8,6 +8,7 @@ import {
 } from "vitest";
 import {
 	__resetForTests,
+	clearSessionCache,
 	installSessionFetchDedupe,
 } from "./dedupe.js";
 
@@ -354,6 +355,144 @@ describe("installSessionFetchDedupe", () => {
 		await window.fetch("https://other.example.com/api/auth/session");
 
 		expect(upstream).toHaveBeenCalledTimes(2);
+	});
+
+	it("clearSessionCache() forces the next request to hit the network (post sign-out flow)", async () => {
+		const upstream = makeFetchMock([
+			() => jsonResponse({ user: { id: "1" } }),
+			() => jsonResponse({ user: null }),
+		]);
+		window.fetch = upstream as unknown as typeof fetch;
+
+		installSessionFetchDedupe();
+
+		const authed = await window.fetch("/api/auth/session");
+		await expect(authed.json()).resolves.toEqual({ user: { id: "1" } });
+
+		// Simulate post-signOut() invalidation.
+		clearSessionCache();
+
+		const afterSignout = await window.fetch("/api/auth/session");
+		await expect(afterSignout.json()).resolves.toEqual({ user: null });
+		expect(upstream).toHaveBeenCalledTimes(2);
+	});
+
+	it("clearSessionCache() is a safe no-op when the wrapper is not installed", () => {
+		expect(() => clearSessionCache()).not.toThrow();
+	});
+
+	it("clearSessionCache() while a request is in flight prevents the stale response from populating the cache", async () => {
+		let resolveFirst!: (r: Response) => void;
+		const responses: Array<() => Promise<Response> | Response> = [
+			() => new Promise<Response>((r) => {
+				resolveFirst = r;
+			}),
+			() => jsonResponse({ user: null }),
+			() => jsonResponse({ user: null }),
+		];
+		let call = 0;
+		const upstream = vi.fn(async () => {
+			const factory = responses[Math.min(call, responses.length - 1)];
+			call += 1;
+			return factory();
+		});
+		window.fetch = upstream as unknown as typeof fetch;
+
+		installSessionFetchDedupe();
+
+		// Start a request (pretending the user is authenticated).
+		const pending = window.fetch("/api/auth/session");
+
+		// Simulate signOut() completing and invalidating the cache while
+		// the first request is still in flight.
+		clearSessionCache();
+
+		// Now the pre-signout response lands. Joined callers still get it,
+		// but it must NOT be written to the cache.
+		resolveFirst(jsonResponse({ user: { id: "pre-signout" } }));
+		const stale = await pending;
+		await expect(stale.json()).resolves.toEqual({
+			user: { id: "pre-signout" },
+		});
+
+		// Next read must hit the network and see the post-signout state.
+		const fresh = await window.fetch("/api/auth/session");
+		await expect(fresh.json()).resolves.toEqual({ user: null });
+		expect(upstream).toHaveBeenCalledTimes(2);
+	});
+
+	it("clearSessionCache() mid-flight causes a new caller to start a fresh upstream", async () => {
+		let resolveFirst!: (r: Response) => void;
+		let resolveSecond!: (r: Response) => void;
+		const upstream = vi.fn()
+			.mockImplementationOnce(
+				() => new Promise<Response>((r) => {
+					resolveFirst = r;
+				}),
+			)
+			.mockImplementationOnce(
+				() => new Promise<Response>((r) => {
+					resolveSecond = r;
+				}),
+			);
+		window.fetch = upstream as unknown as typeof fetch;
+
+		installSessionFetchDedupe();
+
+		const a = window.fetch("/api/auth/session");
+		clearSessionCache();
+		const b = window.fetch("/api/auth/session");
+
+		// Two upstream calls should now be in flight.
+		expect(upstream).toHaveBeenCalledTimes(2);
+
+		resolveFirst(jsonResponse({ user: { id: "old" } }));
+		resolveSecond(jsonResponse({ user: { id: "new" } }));
+
+		await expect((await a).json()).resolves.toEqual({
+			user: { id: "old" },
+		});
+		await expect((await b).json()).resolves.toEqual({
+			user: { id: "new" },
+		});
+	});
+
+	it("serves null-body status responses (204) from cache without throwing", async () => {
+		const upstream = makeFetchMock([
+			() => new Response(null, { status: 204 }),
+			() => new Response(null, { status: 204 }),
+		]);
+		window.fetch = upstream as unknown as typeof fetch;
+
+		installSessionFetchDedupe();
+
+		const first = await window.fetch("/api/auth/session");
+		expect(first.status).toBe(204);
+
+		// Second call is served from cache — must not throw on
+		// Response construction for a 204 status.
+		const second = await window.fetch("/api/auth/session");
+		expect(second.status).toBe(204);
+		expect(upstream).toHaveBeenCalledTimes(1);
+	});
+
+	it("preserves referrer and referrerPolicy on the detached upstream call", async () => {
+		let capturedInit: RequestInit | undefined;
+		const upstream = vi.fn((_input: unknown, init?: RequestInit) => {
+			capturedInit = init;
+			return Promise.resolve(jsonResponse({ user: { id: "1" } }));
+		});
+		window.fetch = upstream as unknown as typeof fetch;
+
+		installSessionFetchDedupe();
+
+		await window.fetch("/api/auth/session", {
+			referrer: "https://example.com/from",
+			referrerPolicy: "no-referrer-when-downgrade",
+		});
+
+		expect(capturedInit?.referrer).toBe("https://example.com/from");
+		expect(capturedInit?.referrerPolicy).toBe("no-referrer-when-downgrade");
 	});
 
 	it("accepts a custom match function", async () => {
