@@ -10,6 +10,7 @@
 - Safe with `AbortSignal`: one caller's abort never kills the shared request or other joined callers
 - Supports cross-origin auth endpoints and custom matchers
 - Honors explicit cache-bypass (`cache: "no-store"` / `"reload"` / `"no-cache"`, `Cache-Control: no-cache/no-store`)
+- Explicit `clearSessionCache()` for post-`signOut()` / `signIn()` invalidation
 - SSR-safe: no-op on the server; never patches `globalThis.fetch` in Node
 - ESM + CJS, with full TypeScript types
 - Install once at module scope; forget about it
@@ -208,6 +209,27 @@ The upstream network request is detached from every caller's signal, so aborting
 ### How do I force a fresh network request?
 
 Pass `cache: "no-store"` (or `"reload"` / `"no-cache"`), or a `Cache-Control: no-cache` / `no-store` header. These requests bypass the dedupe entirely and hit the network directly.
+
+### What about `signOut()` / `signIn()`?
+
+The cache TTL is 1.5 seconds by default. If your app calls `getSession()` (or hits `/api/auth/session` directly) **within that window after sign-out or sign-in**, it may be answered from the stale pre-signout response.
+
+This is a UX consistency window, not a security issue — the server has already revoked the session, and the stale read expires within `ttlMs`. For apps that want zero such window, call `clearSessionCache()` explicitly:
+
+```ts
+import { signOut, signIn } from "next-auth/react";
+import { clearSessionCache } from "nextauth-session-dedupe";
+
+await signOut({ redirect: false });
+clearSessionCache();
+
+await signIn("credentials", { redirect: false, /* ... */ });
+clearSessionCache();
+```
+
+`clearSessionCache()` wipes the cached response without uninstalling the wrapper. The next matching request hits the network and repopulates the cache with the new state. It's a safe no-op on the server and when the wrapper is not installed.
+
+Note: if a session fetch was **already in flight** at the moment you call `clearSessionCache()`, any response that lands from it is delivered to its existing callers but is **not** written to the cache. New callers that arrive after invalidation start a fresh upstream request rather than joining onto the soon-to-be-discarded one. This means you can temporarily see multiple concurrent session fetches immediately after `clearSessionCache()` — this is intentional and the tradeoff for guaranteed freshness.
 
 ### Is it safe to call `installSessionFetchDedupe()` more than once?
 
