@@ -1,27 +1,30 @@
 {
-	"name": "nextauth-session-dedupe",
-	"version": "0.3.0",
-	"description": "Drop-in fix for NextAuth v5 / Auth.js firing duplicate GET /api/auth/session requests on every page load. Dedupes at the fetch layer with a short TTL cache and in-flight promise coalescing.",
+	"name": "fetch-coalescer",
+	"version": "1.0.0",
+	"description": "Coalesce duplicate GETs to the same URL at the fetch layer (in-flight merging + short TTL cache). Ships with defaults for Auth.js / NextAuth session; works for any fetch-based duplicate-request pattern via path/match.",
 	"keywords": [
+		"fetch",
+		"fetch-coalescer",
+		"coalesce",
+		"dedupe",
+		"duplicate-requests",
+		"request-coalescing",
+		"cache",
+		"session",
 		"nextauth",
 		"next-auth",
 		"authjs",
 		"auth.js",
-		"session",
-		"dedupe",
-		"cache",
-		"fetch",
 		"broadcastchannel",
-		"performance",
-		"request-coalescing"
+		"performance"
 	],
-	"homepage": "https://github.com/Aman-456/nextauth-session-dedupe#readme",
+	"homepage": "https://github.com/Aman-456/fetch-coalescer#readme",
 	"bugs": {
-		"url": "https://github.com/Aman-456/nextauth-session-dedupe/issues"
+		"url": "https://github.com/Aman-456/fetch-coalescer/issues"
 	},
 	"repository": {
 		"type": "git",
-		"url": "git+https://github.com/Aman-456/nextauth-session-dedupe.git"
+		"url": "git+https://github.com/Aman-456/fetch-coalescer.git"
 	},
 	"license": "MIT",
 	"author": {

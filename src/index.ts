@@ -1,8 +1,8 @@
 export {
-	installSessionFetchDedupe,
-	clearSessionCache,
-	getSessionFetchDedupeStats,
-	type SessionFetchDedupeOptions,
-	type SessionFetchDedupeStats,
-	type SessionMatchContext,
+	installFetchCoalescer,
+	clearCoalescerCache,
+	getCoalescerStats,
+	type FetchCoalescerOptions,
+	type CoalescerStats,
+	type CoalescerMatchContext,
 } from "./dedupe.js";

@@ -8,9 +8,9 @@ import {
 } from "vitest";
 import {
 	__resetForTests,
-	clearSessionCache,
-	getSessionFetchDedupeStats,
-	installSessionFetchDedupe,
+	clearCoalescerCache,
+	getCoalescerStats,
+	installFetchCoalescer,
 } from "./dedupe.js";
 
 function jsonResponse(body: unknown, init: ResponseInit = {}): Response {
@@ -30,7 +30,7 @@ function makeFetchMock(responses: Array<() => Response | Promise<Response>>) {
 	});
 }
 
-describe("installSessionFetchDedupe", () => {
+describe("installFetchCoalescer", () => {
 	let realFetch: typeof fetch;
 
 	beforeEach(() => {
@@ -49,7 +49,7 @@ describe("installSessionFetchDedupe", () => {
 		]);
 		window.fetch = upstream as unknown as typeof fetch;
 
-		installSessionFetchDedupe();
+		installFetchCoalescer();
 
 		const a = await window.fetch("/api/auth/session");
 		const b = await window.fetch("/api/auth/session");
@@ -68,7 +68,7 @@ describe("installSessionFetchDedupe", () => {
 		]);
 		window.fetch = upstream as unknown as typeof fetch;
 
-		installSessionFetchDedupe({ ttlMs: 1000 });
+		installFetchCoalescer({ ttlMs: 1000 });
 
 		await window.fetch("/api/auth/session");
 		vi.advanceTimersByTime(1500);
@@ -88,7 +88,7 @@ describe("installSessionFetchDedupe", () => {
 		);
 		window.fetch = upstream as unknown as typeof fetch;
 
-		installSessionFetchDedupe();
+		installFetchCoalescer();
 
 		const p1 = window.fetch("/api/auth/session");
 		const p2 = window.fetch("/api/auth/session");
@@ -110,7 +110,7 @@ describe("installSessionFetchDedupe", () => {
 		]);
 		window.fetch = upstream as unknown as typeof fetch;
 
-		installSessionFetchDedupe();
+		installFetchCoalescer();
 
 		await window.fetch("/api/other");
 		await window.fetch("/api/other");
@@ -125,7 +125,7 @@ describe("installSessionFetchDedupe", () => {
 		]);
 		window.fetch = upstream as unknown as typeof fetch;
 
-		installSessionFetchDedupe();
+		installFetchCoalescer();
 
 		await window.fetch("/api/auth/session", { method: "POST" });
 		await window.fetch("/api/auth/session", { method: "POST" });
@@ -140,7 +140,7 @@ describe("installSessionFetchDedupe", () => {
 		]);
 		window.fetch = upstream as unknown as typeof fetch;
 
-		installSessionFetchDedupe();
+		installFetchCoalescer();
 
 		const a = await window.fetch("/api/auth/session");
 		const b = await window.fetch("/api/auth/session");
@@ -156,8 +156,8 @@ describe("installSessionFetchDedupe", () => {
 		]);
 		window.fetch = upstream as unknown as typeof fetch;
 
-		installSessionFetchDedupe();
-		installSessionFetchDedupe({ ttlMs: 5000 });
+		installFetchCoalescer();
+		installFetchCoalescer({ ttlMs: 5000 });
 
 		await window.fetch("/api/auth/session");
 		await window.fetch("/api/auth/session");
@@ -172,7 +172,7 @@ describe("installSessionFetchDedupe", () => {
 		]);
 		window.fetch = upstream as unknown as typeof fetch;
 
-		installSessionFetchDedupe({ path: "/my-app/api/auth/session" });
+		installFetchCoalescer({ path: "/my-app/api/auth/session" });
 
 		await window.fetch("/my-app/api/auth/session");
 		await window.fetch("/my-app/api/auth/session");
@@ -188,7 +188,7 @@ describe("installSessionFetchDedupe", () => {
 		]);
 		window.fetch = upstream as unknown as typeof fetch;
 
-		installSessionFetchDedupe();
+		installFetchCoalescer();
 
 		const a = await window.fetch("/api/auth/session");
 		const bodyA = await a.text();
@@ -205,7 +205,7 @@ describe("installSessionFetchDedupe", () => {
 		]);
 		window.fetch = upstream as unknown as typeof fetch;
 
-		const uninstall = installSessionFetchDedupe();
+		const uninstall = installFetchCoalescer();
 		await window.fetch("/api/auth/session");
 		uninstall();
 
@@ -223,7 +223,7 @@ describe("installSessionFetchDedupe", () => {
 		);
 		window.fetch = upstream as unknown as typeof fetch;
 
-		installSessionFetchDedupe();
+		installFetchCoalescer();
 
 		const ac = new AbortController();
 		const aborted = window.fetch("/api/auth/session", { signal: ac.signal });
@@ -251,7 +251,7 @@ describe("installSessionFetchDedupe", () => {
 		});
 		window.fetch = upstream as unknown as typeof fetch;
 
-		installSessionFetchDedupe();
+		installFetchCoalescer();
 
 		const ac = new AbortController();
 		const firstCaller = window.fetch("/api/auth/session", {
@@ -277,7 +277,7 @@ describe("installSessionFetchDedupe", () => {
 		]);
 		window.fetch = upstream as unknown as typeof fetch;
 
-		installSessionFetchDedupe();
+		installFetchCoalescer();
 
 		const ac = new AbortController();
 		ac.abort();
@@ -295,7 +295,7 @@ describe("installSessionFetchDedupe", () => {
 		]);
 		window.fetch = upstream as unknown as typeof fetch;
 
-		installSessionFetchDedupe();
+		installFetchCoalescer();
 
 		await window.fetch("/api/auth/session");
 		const second = await window.fetch("/api/auth/session", {
@@ -313,7 +313,7 @@ describe("installSessionFetchDedupe", () => {
 		]);
 		window.fetch = upstream as unknown as typeof fetch;
 
-		installSessionFetchDedupe();
+		installFetchCoalescer();
 
 		await window.fetch("/api/auth/session");
 		const second = await window.fetch("/api/auth/session", {
@@ -330,7 +330,7 @@ describe("installSessionFetchDedupe", () => {
 		]);
 		window.fetch = upstream as unknown as typeof fetch;
 
-		installSessionFetchDedupe({
+		installFetchCoalescer({
 			path: "https://auth.example.com/api/auth/session",
 		});
 
@@ -350,7 +350,7 @@ describe("installSessionFetchDedupe", () => {
 		]);
 		window.fetch = upstream as unknown as typeof fetch;
 
-		installSessionFetchDedupe();
+		installFetchCoalescer();
 
 		await window.fetch("https://other.example.com/api/auth/session");
 		await window.fetch("https://other.example.com/api/auth/session");
@@ -358,31 +358,31 @@ describe("installSessionFetchDedupe", () => {
 		expect(upstream).toHaveBeenCalledTimes(2);
 	});
 
-	it("clearSessionCache() forces the next request to hit the network (post sign-out flow)", async () => {
+	it("clearCoalescerCache() forces the next request to hit the network (post sign-out flow)", async () => {
 		const upstream = makeFetchMock([
 			() => jsonResponse({ user: { id: "1" } }),
 			() => jsonResponse({ user: null }),
 		]);
 		window.fetch = upstream as unknown as typeof fetch;
 
-		installSessionFetchDedupe();
+		installFetchCoalescer();
 
 		const authed = await window.fetch("/api/auth/session");
 		await expect(authed.json()).resolves.toEqual({ user: { id: "1" } });
 
 		// Simulate post-signOut() invalidation.
-		clearSessionCache();
+		clearCoalescerCache();
 
 		const afterSignout = await window.fetch("/api/auth/session");
 		await expect(afterSignout.json()).resolves.toEqual({ user: null });
 		expect(upstream).toHaveBeenCalledTimes(2);
 	});
 
-	it("clearSessionCache() is a safe no-op when the wrapper is not installed", () => {
-		expect(() => clearSessionCache()).not.toThrow();
+	it("clearCoalescerCache() is a safe no-op when the wrapper is not installed", () => {
+		expect(() => clearCoalescerCache()).not.toThrow();
 	});
 
-	it("clearSessionCache() while a request is in flight prevents the stale response from populating the cache", async () => {
+	it("clearCoalescerCache() while a request is in flight prevents the stale response from populating the cache", async () => {
 		let resolveFirst!: (r: Response) => void;
 		const responses: Array<() => Promise<Response> | Response> = [
 			() => new Promise<Response>((r) => {
@@ -399,14 +399,14 @@ describe("installSessionFetchDedupe", () => {
 		});
 		window.fetch = upstream as unknown as typeof fetch;
 
-		installSessionFetchDedupe();
+		installFetchCoalescer();
 
 		// Start a request (pretending the user is authenticated).
 		const pending = window.fetch("/api/auth/session");
 
 		// Simulate signOut() completing and invalidating the cache while
 		// the first request is still in flight.
-		clearSessionCache();
+		clearCoalescerCache();
 
 		// Now the pre-signout response lands. Joined callers still get it,
 		// but it must NOT be written to the cache.
@@ -422,7 +422,7 @@ describe("installSessionFetchDedupe", () => {
 		expect(upstream).toHaveBeenCalledTimes(2);
 	});
 
-	it("clearSessionCache() mid-flight causes a new caller to start a fresh upstream", async () => {
+	it("clearCoalescerCache() mid-flight causes a new caller to start a fresh upstream", async () => {
 		let resolveFirst!: (r: Response) => void;
 		let resolveSecond!: (r: Response) => void;
 		const upstream = vi.fn()
@@ -438,10 +438,10 @@ describe("installSessionFetchDedupe", () => {
 			);
 		window.fetch = upstream as unknown as typeof fetch;
 
-		installSessionFetchDedupe();
+		installFetchCoalescer();
 
 		const a = window.fetch("/api/auth/session");
-		clearSessionCache();
+		clearCoalescerCache();
 		const b = window.fetch("/api/auth/session");
 
 		// Two upstream calls should now be in flight.
@@ -465,7 +465,7 @@ describe("installSessionFetchDedupe", () => {
 		]);
 		window.fetch = upstream as unknown as typeof fetch;
 
-		installSessionFetchDedupe();
+		installFetchCoalescer();
 
 		const first = await window.fetch("/api/auth/session");
 		expect(first.status).toBe(204);
@@ -485,7 +485,7 @@ describe("installSessionFetchDedupe", () => {
 		});
 		window.fetch = upstream as unknown as typeof fetch;
 
-		installSessionFetchDedupe();
+		installFetchCoalescer();
 
 		await window.fetch("/api/auth/session", {
 			referrer: "https://example.com/from",
@@ -502,7 +502,7 @@ describe("installSessionFetchDedupe", () => {
 		]);
 		window.fetch = upstream as unknown as typeof fetch;
 
-		installSessionFetchDedupe({
+		installFetchCoalescer({
 			match: ({ url, sameOrigin }) =>
 				sameOrigin && url.pathname === "/custom/session/route",
 		});
@@ -522,7 +522,7 @@ describe("installSessionFetchDedupe", () => {
 		]);
 		window.fetch = upstream as unknown as typeof fetch;
 
-		installSessionFetchDedupe({
+		installFetchCoalescer({
 			paths: ["/api/auth/session", "/tenant/api/auth/session"],
 		});
 
@@ -534,8 +534,8 @@ describe("installSessionFetchDedupe", () => {
 		expect(upstream).toHaveBeenCalledTimes(2);
 	});
 
-	it("getSessionFetchDedupeStats tracks hits, misses, and cacheClears", async () => {
-		expect(getSessionFetchDedupeStats()).toEqual({
+	it("getCoalescerStats tracks hits, misses, and cacheClears", async () => {
+		expect(getCoalescerStats()).toEqual({
 			hits: 0,
 			misses: 0,
 			coalesced: 0,
@@ -548,23 +548,23 @@ describe("installSessionFetchDedupe", () => {
 		]);
 		window.fetch = upstream as unknown as typeof fetch;
 
-		installSessionFetchDedupe();
+		installFetchCoalescer();
 
 		await window.fetch("/api/auth/session");
-		expect(getSessionFetchDedupeStats().misses).toBe(1);
-		expect(getSessionFetchDedupeStats().hits).toBe(0);
+		expect(getCoalescerStats().misses).toBe(1);
+		expect(getCoalescerStats().hits).toBe(0);
 
 		await window.fetch("/api/auth/session");
-		expect(getSessionFetchDedupeStats().hits).toBe(1);
+		expect(getCoalescerStats().hits).toBe(1);
 
-		clearSessionCache();
-		expect(getSessionFetchDedupeStats().cacheClears).toBe(1);
+		clearCoalescerCache();
+		expect(getCoalescerStats().cacheClears).toBe(1);
 
 		await window.fetch("/api/auth/session");
-		expect(getSessionFetchDedupeStats().misses).toBe(2);
+		expect(getCoalescerStats().misses).toBe(2);
 	});
 
-	it("getSessionFetchDedupeStats increments coalesced for joined in-flight calls", async () => {
+	it("getCoalescerStats increments coalesced for joined in-flight calls", async () => {
 		let resolveUpstream!: (r: Response) => void;
 		const upstream = vi.fn(
 			() =>
@@ -574,7 +574,7 @@ describe("installSessionFetchDedupe", () => {
 		);
 		window.fetch = upstream as unknown as typeof fetch;
 
-		installSessionFetchDedupe();
+		installFetchCoalescer();
 
 		const p1 = window.fetch("/api/auth/session");
 		const p2 = window.fetch("/api/auth/session");
@@ -582,7 +582,7 @@ describe("installSessionFetchDedupe", () => {
 
 		await Promise.all([p1, p2]);
 
-		expect(getSessionFetchDedupeStats()).toMatchObject({
+		expect(getCoalescerStats()).toMatchObject({
 			misses: 1,
 			coalesced: 1,
 		});

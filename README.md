@@ -1,22 +1,50 @@
-# nextauth-session-dedupe
+# fetch-coalescer
 
-> Drop-in fix for NextAuth v5 / Auth.js firing duplicate `GET /api/auth/session` requests on every page load.
+> **`window.fetch` wrapper:** merge overlapping GETs to the same URL into **one** in-flight request (coalescing) and serve a **short TTL** in-memory replay so duplicate callers don’t multiply network work. Intended for small JSON responses; **not** NextAuth-specific code — it never imports NextAuth.
 
-`SessionProvider` in NextAuth v5 issues **two** requests to `/api/auth/session` on the initial mount of every page. This package dedupes them at the `fetch` layer with a short TTL cache and in-flight promise coalescing — no NextAuth internals touched.
+**Defaults target Auth.js / NextAuth:** `path` is `/api/auth/session`. The most common motivation is NextAuth v5 `SessionProvider` firing **two** session fetches on mount (BroadcastChannel echo); this fixes that without monkey-patching NextAuth. **Any** duplicate `fetch` pattern to a configured URL benefits — use `path`, `paths`, or `match` for your routes.
 
 - Zero dependencies
-- Works with `next-auth@5.x` and `@auth/*` (Auth.js) — both expose the same `/api/auth/session` endpoint and the same client behavior this package targets
+- Works with `next-auth@5.x` / `@auth/*` session clients **and** other libraries that duplicate GETs to the same URL
 - Tiny (~2 KB min+gzip)
 - Safe with `AbortSignal`: one caller's abort never kills the shared request or other joined callers
 - Supports cross-origin auth endpoints and custom matchers
 - Honors explicit cache-bypass (`cache: "no-store"` / `"reload"` / `"no-cache"`, `Cache-Control: no-cache/no-store`)
-- Explicit `clearSessionCache()` for post-`signOut()` / `signIn()` invalidation
-- Optional `paths: string[]` and `getSessionFetchDedupeStats()` (v0.3.0)
+- Explicit `clearCoalescerCache()` for post-`signOut()` / `signIn()` invalidation
+- Optional `paths: string[]` and `getCoalescerStats()`
 - SSR-safe: no-op on the server; never patches `globalThis.fetch` in Node
 - ESM + CJS, with full TypeScript types
 - Install once at module scope; forget about it
 
-## Why this exists
+## Migrating from `nextauth-session-dedupe`
+
+Published as **`nextauth-session-dedupe`** through v0.3.0. **`fetch-coalescer` v1.0.0** changes the package name and uses generic API identifiers (same behavior).
+
+**1. Package**
+
+```bash
+npm uninstall nextauth-session-dedupe
+npm install fetch-coalescer
+```
+
+**2. Renames** (replace in your codebase):
+
+| Before | After |
+| --- | --- |
+| `installSessionFetchDedupe` | `installFetchCoalescer` |
+| `clearSessionCache` | `clearCoalescerCache` |
+| `getSessionFetchDedupeStats` | `getCoalescerStats` |
+| `SessionFetchDedupeOptions` | `FetchCoalescerOptions` |
+| `SessionFetchDedupeStats` | `CoalescerStats` |
+| `SessionMatchContext` | `CoalescerMatchContext` |
+
+After you publish `fetch-coalescer`, deprecate the old name (from an account that owns the package):
+
+```bash
+npm deprecate nextauth-session-dedupe@latest "Renamed to fetch-coalescer. Use: npm install fetch-coalescer"
+```
+
+## Why this exists (NextAuth / Auth.js)
 
 NextAuth v5's `SessionProvider` does this on mount:
 
@@ -29,7 +57,7 @@ That second request is redundant in the single-tab case. This package intercepts
 ## Install
 
 ```bash
-npm install nextauth-session-dedupe
+npm install fetch-coalescer
 ```
 
 ## Usage
@@ -38,7 +66,7 @@ npm install nextauth-session-dedupe
 
 ```ts
 // Top of a "use client" module, e.g. app/providers.tsx in Next.js
-import "nextauth-session-dedupe/auto";
+import "fetch-coalescer/auto";
 ```
 
 That's it. The wrapper is installed at module load, before any React component mounts, with default options.
@@ -48,11 +76,11 @@ That's it. The wrapper is installed at module load, before any React component m
 ```ts
 "use client";
 
-import { installSessionFetchDedupe } from "nextauth-session-dedupe";
+import { installFetchCoalescer } from "fetch-coalescer";
 
 // Run at module scope so it's ready before SessionProvider mounts.
 if (typeof window !== "undefined") {
-	installSessionFetchDedupe({
+	installFetchCoalescer({
 		// path: "/api/auth/session",  // default
 		// ttlMs: 1500,                 // default
 		// debug: false,                // default
@@ -67,7 +95,7 @@ if (typeof window !== "undefined") {
 "use client";
 
 import { SessionProvider } from "next-auth/react";
-import "nextauth-session-dedupe/auto";
+import "fetch-coalescer/auto";
 
 export function Providers({ children }: { children: React.ReactNode }) {
 	return (
@@ -102,7 +130,7 @@ Combine the dedupe with `refetchOnWindowFocus={false}` and `refetchInterval={0}`
 
 ```tsx
 // pages/_app.tsx
-import "nextauth-session-dedupe/auto";
+import "fetch-coalescer/auto";
 import { SessionProvider } from "next-auth/react";
 import type { AppProps } from "next/app";
 
@@ -127,7 +155,7 @@ export default function App({
 Anywhere in your client entry — `main.tsx`, `index.tsx`, or the module that renders your app root — add the import before rendering:
 
 ```ts
-import "nextauth-session-dedupe/auto";
+import "fetch-coalescer/auto";
 import { createRoot } from "react-dom/client";
 import { App } from "./App";
 
@@ -140,10 +168,10 @@ Enable `debug` temporarily to confirm the wrapper is intercepting. You should se
 
 ```ts
 "use client";
-import { installSessionFetchDedupe } from "nextauth-session-dedupe";
+import { installFetchCoalescer } from "fetch-coalescer";
 
 if (typeof window !== "undefined") {
-	installSessionFetchDedupe({ debug: true });
+	installFetchCoalescer({ debug: true });
 }
 ```
 
@@ -154,19 +182,19 @@ In DevTools → Network, with throttling off, you should see exactly **one** `GE
 | Option    | Type                                       | Default               | Notes                                                                                                                                                                                                                                                                                 |
 | --------- | ------------------------------------------ | --------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `path`    | `string`                                   | `/api/auth/session`   | Pathname matched with `endsWith` — apps with a `basePath` (e.g. `/my-app/api/auth/session`) work without extra config. Pass an absolute URL (`https://auth.example.com/api/auth/session`) to dedupe a **cross-origin** session endpoint. Ignored when `match` is provided, or when `paths` is non-empty. |
-| `paths`   | `string[]`                                 | —                     | **(v0.3.0+)** Multiple patterns with the same rules as `path`. When non-empty, takes precedence over `path`. Each distinct request URL gets its own TTL cache and in-flight slot — responses are not shared across URLs.                                                                |
+| `paths`   | `string[]`                                 | —                     | Multiple patterns with the same rules as `path`. When non-empty, takes precedence over `path`. Each distinct request URL gets its own TTL cache and in-flight slot — responses are not shared across URLs.                                                                |
 | `match`   | `(ctx) => boolean`                         | —                     | Custom matcher. Receives `{ url: URL, method: string, sameOrigin: boolean }` and returns `true` to dedupe. Fully replaces `path`. Non-GET requests are always passed through regardless.                                                                                              |
 | `ttlMs`   | `number`                                   | `1500`                | How long a successful response is reused. Short on purpose — just long enough to absorb the BroadcastChannel echo and React Strict Mode double-mounts.                                                                                                                                |
 | `debug`   | `boolean`                                  | `false`               | When `true`, logs a `console.debug` every time a request is served from cache, joined onto an in-flight promise, or bypassed because the caller opted out of caching.                                                                                                                 |
 
-### Observability (v0.3.0+)
+### Observability
 
-`getSessionFetchDedupeStats()` returns a snapshot of `{ hits, misses, coalesced, cacheClears }`:
+`getCoalescerStats()` returns a snapshot of `{ hits, misses, coalesced, cacheClears }`:
 
 - **hits** — responses served from the in-memory TTL cache  
 - **misses** — new upstream fetches started (not joins)  
 - **coalesced** — callers that awaited an existing in-flight request  
-- **cacheClears** — how many times `clearSessionCache()` ran while installed  
+- **cacheClears** — how many times `clearCoalescerCache()` ran while installed  
 
 Returns all zeros on the server or when the wrapper is not installed.
 
@@ -174,7 +202,7 @@ Returns all zeros on the server or when the wrapper is not installed.
 
 On `window.fetch(input, init)`:
 
-1. If the request isn't a `GET` matched by `path` / `match`, pass through untouched.
+1. If the request isn't a `GET` matched by `path` / `paths` / `match`, pass through untouched.
 2. If the caller opted out of caching (`cache: "no-store" | "reload" | "no-cache"` or a `Cache-Control: no-cache/no-store` request header), pass through untouched.
 3. If the caller's `AbortSignal` is already aborted, reject immediately with an `AbortError` (matching native `fetch`).
 4. If a successful response for this **exact request URL** (`origin` + `pathname` + `search`) is in the cache and younger than `ttlMs`, return a fresh `Response` built from the cached body.
@@ -204,7 +232,7 @@ The default `path` is matched with `endsWith`, so `/my-app/api/auth/session` mat
 Pass an absolute URL as `path`:
 
 ```ts
-installSessionFetchDedupe({
+installFetchCoalescer({
 	path: "https://auth.example.com/api/auth/session",
 });
 ```
@@ -227,30 +255,30 @@ Pass `cache: "no-store"` (or `"reload"` / `"no-cache"`), or a `Cache-Control: no
 
 The cache TTL is 1.5 seconds by default. If your app calls `getSession()` (or hits `/api/auth/session` directly) **within that window after sign-out or sign-in**, it may be answered from the stale pre-signout response.
 
-This is a UX consistency window, not a security issue — the server has already revoked the session, and the stale read expires within `ttlMs`. For apps that want zero such window, call `clearSessionCache()` explicitly:
+This is a UX consistency window, not a security issue — the server has already revoked the session, and the stale read expires within `ttlMs`. For apps that want zero such window, call `clearCoalescerCache()` explicitly:
 
 ```ts
 import { signOut, signIn } from "next-auth/react";
-import { clearSessionCache } from "nextauth-session-dedupe";
+import { clearCoalescerCache } from "fetch-coalescer";
 
 await signOut({ redirect: false });
-clearSessionCache();
+clearCoalescerCache();
 
 await signIn("credentials", { redirect: false, /* ... */ });
-clearSessionCache();
+clearCoalescerCache();
 ```
 
-`clearSessionCache()` wipes the cached response without uninstalling the wrapper. The next matching request hits the network and repopulates the cache with the new state. It's a safe no-op on the server and when the wrapper is not installed.
+`clearCoalescerCache()` clears the in-memory cache (all URL keys) without uninstalling the wrapper. The next matching request hits the network and repopulates the cache with the new state. It's a safe no-op on the server and when the wrapper is not installed.
 
-Note: if a session fetch was **already in flight** at the moment you call `clearSessionCache()`, any response that lands from it is delivered to its existing callers but is **not** written to the cache. New callers that arrive after invalidation start a fresh upstream request rather than joining onto the soon-to-be-discarded one. This means you can temporarily see multiple concurrent session fetches immediately after `clearSessionCache()` — this is intentional and the tradeoff for guaranteed freshness.
+Note: if a session fetch was **already in flight** at the moment you call `clearCoalescerCache()`, any response that lands from it is delivered to its existing callers but is **not** written to the cache. New callers that arrive after invalidation start a fresh upstream request rather than joining onto the soon-to-be-discarded one. This means you can temporarily see multiple concurrent session fetches immediately after `clearCoalescerCache()` — this is intentional and the tradeoff for guaranteed freshness.
 
-### Is it safe to call `installSessionFetchDedupe()` more than once?
+### Is it safe to call `installFetchCoalescer()` more than once?
 
 Yes. The second and subsequent calls only refresh `path`, `paths`, `match`, `ttlMs`, and `debug` on the existing wrapper. They do **not** re-wrap `window.fetch`.
 
 ### Can I uninstall?
 
-`installSessionFetchDedupe()` returns an `uninstall` function that restores the original `fetch`. Most apps never need it; the wrapper is designed to live for the page's lifetime.
+`installFetchCoalescer()` returns an `uninstall` function that restores the original `fetch`. Most apps never need it; the wrapper is designed to live for the page's lifetime.
 
 ### Does it work with SWR / React Query / any other library that calls `useSession` internally?
 

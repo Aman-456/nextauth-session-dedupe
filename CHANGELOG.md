@@ -1,6 +1,32 @@
-# nextauth-session-dedupe
+# fetch-coalescer
 
-## 0.3.0
+## 1.0.0
+
+### Breaking Changes
+
+- **npm package renamed** from `nextauth-session-dedupe` to `fetch-coalescer`.
+
+- **Public APIs renamed** (generic naming; behavior unchanged from
+  `nextauth-session-dedupe@0.3.0`):
+
+  | Old | New |
+  | --- | --- |
+  | `installSessionFetchDedupe` | `installFetchCoalescer` |
+  | `clearSessionCache` | `clearCoalescerCache` |
+  | `getSessionFetchDedupeStats` | `getCoalescerStats` |
+  | `SessionFetchDedupeOptions` | `FetchCoalescerOptions` |
+  | `SessionFetchDedupeStats` | `CoalescerStats` |
+  | `SessionMatchContext` | `CoalescerMatchContext` |
+
+  ```text
+  nextauth-session-dedupe  →  fetch-coalescer
+  ```
+
+  Deprecate the old package name on npm after publishing (see README).
+
+---
+
+## 0.3.0 (as `nextauth-session-dedupe`)
 
 ### Minor Changes
 
@@ -43,7 +69,7 @@
 
   ```ts
   import { signOut } from "next-auth/react";
-  import { clearSessionCache } from "nextauth-session-dedupe";
+  import { clearSessionCache } from "fetch-coalescer";
 
   await signOut({ redirect: false });
   clearSessionCache();
@@ -91,7 +117,7 @@
 
   - Zero dependencies; ESM + CJS with full TypeScript types.
   - `installSessionFetchDedupe(options)` named entry point and
-    `nextauth-session-dedupe/auto` side-effect entry point.
+    `fetch-coalescer/auto` side-effect entry point (formerly `nextauth-session-dedupe/auto`).
   - `AbortSignal` isolation: one caller aborting never kills the shared
     upstream request or affects other joined callers.
   - Cross-origin auth endpoint support via absolute-URL `path`, plus a

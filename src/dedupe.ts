@@ -1,6 +1,7 @@
 /**
- * Short-lived client-side cache + in-flight coalescing for the NextAuth v5 /
- * Auth.js session endpoint.
+ * Client-side `window.fetch` wrapper: in-flight coalescing + short TTL cache for
+ * duplicate GETs to a matched URL. Defaults suit Auth.js / NextAuth session;
+ * configurable for any fetch-based duplicate-request pattern.
  *
  * ## The problem
  *
@@ -45,7 +46,7 @@
  *     `fetch` behavior.
  *   - **SSR / Node.** Every entry point is guarded by `typeof window !==
  *     "undefined"`; `globalThis.fetch` on the server is never touched.
- *   - **Explicit invalidation.** `clearSessionCache()` wipes the in-memory
+ *   - **Explicit invalidation.** `clearCoalescerCache()` wipes the in-memory
  *     cache (e.g. right after `signOut()` / `signIn()`) so the next read
  *     hits the network and reflects the new auth state immediately.
  *
@@ -57,11 +58,11 @@
  *     Everything else passes through untouched.
  *   - The TTL window is short enough that user-driven flows (sign in, sign
  *     out, manual `update()`) happen well outside it.
- *   - Idempotent: calling `installSessionFetchDedupe()` more than once is a
+ *   - Idempotent: calling `installFetchCoalescer()` more than once is a
  *     no-op that only updates options on the existing wrapper.
  */
 
-export interface SessionMatchContext {
+export interface CoalescerMatchContext {
 	/** The fully-qualified URL of the request. */
 	url: URL;
 	/** Uppercased HTTP method. */
@@ -70,7 +71,7 @@ export interface SessionMatchContext {
 	sameOrigin: boolean;
 }
 
-export interface SessionFetchDedupeOptions {
+export interface FetchCoalescerOptions {
 	/**
 	 * URL to dedupe on. Two forms are supported:
 	 *
@@ -108,7 +109,7 @@ export interface SessionFetchDedupeOptions {
 	 * Non-GET requests are always passed through, even if `match` returns
 	 * `true`. Caching a non-idempotent method would be unsafe.
 	 */
-	match?: (context: SessionMatchContext) => boolean;
+	match?: (context: CoalescerMatchContext) => boolean;
 
 	/**
 	 * Cache time-to-live in milliseconds. A second request that arrives within
@@ -132,15 +133,15 @@ export interface SessionFetchDedupeOptions {
 	debug?: boolean;
 }
 
-/** Counters for observability; see {@link getSessionFetchDedupeStats}. */
-export interface SessionFetchDedupeStats {
+/** Counters for observability; see {@link getCoalescerStats}. */
+export interface CoalescerStats {
 	/** Responses served from the in-memory TTL cache. */
 	hits: number;
 	/** New upstream fetches started (cache empty / expired, no in-flight join). */
 	misses: number;
 	/** Callers that joined an existing in-flight request instead of starting upstream. */
 	coalesced: number;
-	/** Times {@link clearSessionCache} ran while the wrapper was installed. */
+	/** Times {@link clearCoalescerCache} ran while the wrapper was installed. */
 	cacheClears: number;
 }
 
@@ -154,28 +155,28 @@ interface CachedResponse {
 
 interface InstallState {
 	paths: string[];
-	match: ((context: SessionMatchContext) => boolean) | null;
+	match: ((context: CoalescerMatchContext) => boolean) | null;
 	ttlMs: number;
 	debug: boolean;
 	/** Per-request URL key → buffered response (see {@link buildCacheKey}). */
 	cached: Map<string, CachedResponse>;
 	inflight: Map<string, Promise<Response>>;
 	/**
-	 * Monotonic counter bumped every time `clearSessionCache()` is called.
+	 * Monotonic counter bumped every time `clearCoalescerCache()` is called.
 	 * A shared upstream call snapshots this at start time and only writes
 	 * to `cached` on resolve if it still matches — this closes the race
 	 * where a request in flight at the moment of invalidation would
 	 * otherwise repopulate the cache with stale data.
 	 */
 	cacheGeneration: number;
-	stats: SessionFetchDedupeStats;
+	stats: CoalescerStats;
 	originalFetch: typeof fetch;
 }
 
 const DEFAULT_PATH = "/api/auth/session";
 const DEFAULT_TTL_MS = 1500;
 
-const EMPTY_STATS: SessionFetchDedupeStats = {
+const EMPTY_STATS: CoalescerStats = {
 	hits: 0,
 	misses: 0,
 	coalesced: 0,
@@ -184,7 +185,7 @@ const EMPTY_STATS: SessionFetchDedupeStats = {
 
 let state: InstallState | null = null;
 
-function resolvePaths(options: SessionFetchDedupeOptions): string[] {
+function resolvePaths(options: FetchCoalescerOptions): string[] {
 	if (options.paths !== undefined && options.paths.length > 0) {
 		return options.paths.slice();
 	}
@@ -319,7 +320,7 @@ function matches(
 		const url = resolveRequestUrl(input);
 		if (!url) return false;
 		const sameOrigin = url.origin === window.location.origin;
-		const context: SessionMatchContext = { url, method, sameOrigin };
+		const context: CoalescerMatchContext = { url, method, sameOrigin };
 		return installed.match(context);
 	}
 
@@ -474,7 +475,7 @@ function makeDetachedCall(
 function logDebug(state: InstallState, message: string, extra: object): void {
 	if (!state.debug) return;
 	// eslint-disable-next-line no-console
-	console.debug(`[nextauth-session-dedupe] ${message}`, extra);
+	console.debug(`[fetch-coalescer] ${message}`, extra);
 }
 
 /**
@@ -487,12 +488,12 @@ function logDebug(state: InstallState, message: string, extra: object): void {
  * clears any cached response. Most apps never need to uninstall; the wrapper
  * is designed to live for the page's lifetime.
  *
- * Calling `installSessionFetchDedupe()` a second time is a no-op that only
+ * Calling `installFetchCoalescer()` a second time is a no-op that only
  * updates `path`, `paths`, `match`, `ttlMs`, and `debug` on the
  * already-installed wrapper. It will not double-wrap `window.fetch`.
  */
-export function installSessionFetchDedupe(
-	options: SessionFetchDedupeOptions = {},
+export function installFetchCoalescer(
+	options: FetchCoalescerOptions = {},
 ): () => void {
 	if (typeof window === "undefined") {
 		return () => {
@@ -589,7 +590,7 @@ export function installSessionFetchDedupe(
 		const upstreamPromise = state.originalFetch(upstreamUrl, upstreamInit);
 
 		// Snapshot the generation at request-start time. If
-		// `clearSessionCache()` runs before this promise resolves, the
+		// `clearCoalescerCache()` runs before this promise resolves, the
 		// generation bumps and we refuse to populate the cache with the
 		// now-stale response.
 		const startGeneration = state.cacheGeneration;
@@ -615,7 +616,7 @@ export function installSessionFetchDedupe(
 					if (state.debug) {
 						// eslint-disable-next-line no-console
 						console.warn(
-							"[nextauth-session-dedupe] failed to buffer response body; skipping cache",
+							"[fetch-coalescer] failed to buffer response body; skipping cache",
 							error,
 						);
 					}
@@ -653,7 +654,7 @@ function createUninstaller(installed: InstallState): () => void {
 }
 
 /**
- * Clear the in-memory session cache, without uninstalling the wrapper.
+ * Clear the in-memory coalescer cache, without uninstalling the wrapper.
  *
  * The next matching request will miss the cache and hit the network. This
  * does not abort any in-flight request; callers already joined to an
@@ -667,10 +668,10 @@ function createUninstaller(installed: InstallState): () => void {
  *
  * ```ts
  * import { signOut } from "next-auth/react";
- * import { clearSessionCache } from "nextauth-session-dedupe";
+ * import { clearCoalescerCache } from "fetch-coalescer";
  *
  * await signOut({ redirect: false });
- * clearSessionCache();
+ * clearCoalescerCache();
  * ```
  *
  * Without this call, the window is bounded by `ttlMs` (default 1.5 s) and
@@ -681,7 +682,7 @@ function createUninstaller(installed: InstallState): () => void {
  *
  * No-op on the server, or if the wrapper is not installed.
  */
-export function clearSessionCache(): void {
+export function clearCoalescerCache(): void {
 	if (typeof window === "undefined") return;
 	if (!state) return;
 	state.cached.clear();
@@ -703,9 +704,9 @@ export function clearSessionCache(): void {
  * - **hits** — responses served from the TTL cache.
  * - **misses** — new upstream fetches started (not joins).
  * - **coalesced** — callers that awaited an existing in-flight promise.
- * - **cacheClears** — {@link clearSessionCache} invocations while installed.
+ * - **cacheClears** — {@link clearCoalescerCache} invocations while installed.
  */
-export function getSessionFetchDedupeStats(): SessionFetchDedupeStats {
+export function getCoalescerStats(): CoalescerStats {
 	if (typeof window === "undefined" || !state) {
 		return { ...EMPTY_STATS };
 	}

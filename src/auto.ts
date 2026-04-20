@@ -4,15 +4,15 @@
  *
  * ```ts
  * // e.g. in a Next.js "use client" module at the top of the tree
- * import "nextauth-session-dedupe/auto";
+ * import "fetch-coalescer/auto";
  * ```
  *
- * Use the named entry point (`import { installSessionFetchDedupe }`) if you
+ * Use the named entry point (`import { installFetchCoalescer }`) if you
  * need to pass options.
  */
 
-import { installSessionFetchDedupe } from "./dedupe.js";
+import { installFetchCoalescer } from "./dedupe.js";
 
 if (typeof window !== "undefined") {
-	installSessionFetchDedupe();
+	installFetchCoalescer();
 }
