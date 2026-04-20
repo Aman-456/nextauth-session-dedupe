@@ -1,5 +1,32 @@
 # nextauth-session-dedupe
 
+## 0.3.0
+
+### Minor Changes
+
+- **`paths: string[]`** — Configure multiple pathname or absolute-URL patterns
+  when an app may use more than one session URL (e.g. multi-tenant). When
+  `paths` is non-empty, it takes precedence over `path`. Cached responses and
+  in-flight coalescing are keyed by full request URL (`origin` + `pathname` +
+  `search`), so different endpoints never share one buffer.
+
+- **`getSessionFetchDedupeStats()`** — Returns `{ hits, misses, coalesced,
+  cacheClears }` for debugging and sanity checks. Zeros when the wrapper is not
+  installed or on the server.
+
+### Patch Changes
+
+- **Per-URL cache and in-flight maps** — Replaces the single global cache entry
+  so multiple configured paths behave correctly.
+
+- **Fast path for same-origin path-only `fetch` strings** — Skips `new URL` when
+  the input is a plain path (`/...` without `?` or `#`) and every configured
+  pattern is a relative pathname (not an absolute `http(s)://` URL).
+
+- **Expired cache entries are removed** on read when past `ttlMs`, so the
+  per-URL cache `Map` does not retain stale keys indefinitely (e.g. many
+  distinct query strings or `paths` changes between installs).
+
 ## 0.2.0
 
 ### Minor Changes

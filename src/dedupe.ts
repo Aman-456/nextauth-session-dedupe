@@ -24,8 +24,9 @@
  *     single network call. Each caller gets their own `.clone()` of the
  *     response so they can read the body independently.
  *   - After a successful response, the body is buffered in memory for a
- *     short TTL (default: 1.5 s). Any subsequent request to the same path
- *     within the TTL is answered from that buffer with zero network cost.
+ *     short TTL (default: 1.5 s), keyed by request URL. Any subsequent
+ *     request to the same URL within the TTL is answered from that buffer
+ *     with zero network cost.
  *
  * ## Edge cases handled
  *
@@ -81,11 +82,24 @@ export interface SessionFetchDedupeOptions {
 	 *     ends with the URL's pathname. Use this when your auth endpoint
 	 *     lives on a different origin than the page.
 	 *
-	 * Ignored when a custom `match` function is supplied.
+	 * Ignored when a custom `match` function is supplied, or when
+	 * {@link paths} is non-empty.
 	 *
 	 * @default "/api/auth/session"
 	 */
 	path?: string;
+
+	/**
+	 * Multiple pathname or absolute URL patterns to dedupe. When non-empty,
+	 * this takes precedence over {@link path}. Each entry uses the same
+	 * rules as {@link path} (pathname `endsWith` for same-origin paths, or
+	 * origin + pathname for absolute URLs).
+	 *
+	 * Cached responses and in-flight coalescing are keyed per resolved
+	 * request URL (`origin` + `pathname` + `search`), so two different
+	 * endpoints do not share one buffer.
+	 */
+	paths?: string[];
 
 	/**
 	 * Custom matcher. When provided, fully replaces the default matching
@@ -118,6 +132,18 @@ export interface SessionFetchDedupeOptions {
 	debug?: boolean;
 }
 
+/** Counters for observability; see {@link getSessionFetchDedupeStats}. */
+export interface SessionFetchDedupeStats {
+	/** Responses served from the in-memory TTL cache. */
+	hits: number;
+	/** New upstream fetches started (cache empty / expired, no in-flight join). */
+	misses: number;
+	/** Callers that joined an existing in-flight request instead of starting upstream. */
+	coalesced: number;
+	/** Times {@link clearSessionCache} ran while the wrapper was installed. */
+	cacheClears: number;
+}
+
 interface CachedResponse {
 	at: number;
 	body: string;
@@ -127,12 +153,13 @@ interface CachedResponse {
 }
 
 interface InstallState {
-	path: string;
+	paths: string[];
 	match: ((context: SessionMatchContext) => boolean) | null;
 	ttlMs: number;
 	debug: boolean;
-	cached: CachedResponse | null;
-	inflight: Promise<Response> | null;
+	/** Per-request URL key → buffered response (see {@link buildCacheKey}). */
+	cached: Map<string, CachedResponse>;
+	inflight: Map<string, Promise<Response>>;
 	/**
 	 * Monotonic counter bumped every time `clearSessionCache()` is called.
 	 * A shared upstream call snapshots this at start time and only writes
@@ -141,13 +168,46 @@ interface InstallState {
 	 * otherwise repopulate the cache with stale data.
 	 */
 	cacheGeneration: number;
+	stats: SessionFetchDedupeStats;
 	originalFetch: typeof fetch;
 }
 
 const DEFAULT_PATH = "/api/auth/session";
 const DEFAULT_TTL_MS = 1500;
 
+const EMPTY_STATS: SessionFetchDedupeStats = {
+	hits: 0,
+	misses: 0,
+	coalesced: 0,
+	cacheClears: 0,
+};
+
 let state: InstallState | null = null;
+
+function resolvePaths(options: SessionFetchDedupeOptions): string[] {
+	if (options.paths !== undefined && options.paths.length > 0) {
+		return options.paths.slice();
+	}
+	return [options.path ?? DEFAULT_PATH];
+}
+
+function canFastPathRelativePathnames(paths: string[]): boolean {
+	return paths.every((p) => !/^https?:\/\//i.test(p));
+}
+
+function resolveRequestUrl(input: RequestInfo | URL): URL | null {
+	try {
+		const raw = extractUrl(input);
+		return new URL(raw, window.location.origin);
+	} catch {
+		return null;
+	}
+}
+
+/** Stable key for cache + in-flight maps: full URL minus hash. */
+function buildCacheKey(url: URL): string {
+	return `${url.origin}${url.pathname}${url.search}`;
+}
 
 function headersToRecord(headers: Headers): Record<string, string> {
 	const record: Record<string, string> = {};
@@ -226,31 +286,15 @@ function callerWantsFresh(
 	return false;
 }
 
-function matches(
-	input: RequestInfo | URL,
-	init: RequestInit | undefined,
-	installed: InstallState,
+function pathnameEndsWithConfiguredPath(
+	url: URL,
+	sameOrigin: boolean,
+	configuredPath: string,
 ): boolean {
-	const method = extractMethod(input, init);
-	if (method !== "GET") return false;
-
-	const raw = extractUrl(input);
-	let url: URL;
-	try {
-		url = new URL(raw, window.location.origin);
-	} catch {
-		return false;
-	}
-
-	const sameOrigin = url.origin === window.location.origin;
-	const context: SessionMatchContext = { url, method, sameOrigin };
-
-	if (installed.match) return installed.match(context);
-
-	if (/^https?:\/\//i.test(installed.path)) {
+	if (/^https?:\/\//i.test(configuredPath)) {
 		let pathUrl: URL;
 		try {
-			pathUrl = new URL(installed.path);
+			pathUrl = new URL(configuredPath);
 		} catch {
 			return false;
 		}
@@ -259,9 +303,54 @@ function matches(
 			url.pathname.endsWith(pathUrl.pathname)
 		);
 	}
-
 	if (!sameOrigin) return false;
-	return url.pathname.endsWith(installed.path);
+	return url.pathname.endsWith(configuredPath);
+}
+
+function matches(
+	input: RequestInfo | URL,
+	init: RequestInit | undefined,
+	installed: InstallState,
+): boolean {
+	const method = extractMethod(input, init);
+	if (method !== "GET") return false;
+
+	if (installed.match) {
+		const url = resolveRequestUrl(input);
+		if (!url) return false;
+		const sameOrigin = url.origin === window.location.origin;
+		const context: SessionMatchContext = { url, method, sameOrigin };
+		return installed.match(context);
+	}
+
+	// Fast path: same-origin path-only string, no query/fragment, only
+	// pathname patterns — avoids `new URL` on the hot path.
+	if (
+		typeof input === "string" &&
+		input.startsWith("/") &&
+		!input.startsWith("//") &&
+		!input.includes("?") &&
+		!input.includes("#") &&
+		canFastPathRelativePathnames(installed.paths)
+	) {
+		for (const p of installed.paths) {
+			if (!/^https?:\/\//i.test(p) && input.endsWith(p)) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	const url = resolveRequestUrl(input);
+	if (!url) return false;
+	const sameOrigin = url.origin === window.location.origin;
+
+	for (const p of installed.paths) {
+		if (pathnameEndsWithConfiguredPath(url, sameOrigin, p)) {
+			return true;
+		}
+	}
+	return false;
 }
 
 function buildResponseFromCache(entry: CachedResponse): Response {
@@ -399,8 +488,8 @@ function logDebug(state: InstallState, message: string, extra: object): void {
  * is designed to live for the page's lifetime.
  *
  * Calling `installSessionFetchDedupe()` a second time is a no-op that only
- * updates `path`, `match`, `ttlMs`, and `debug` on the already-installed
- * wrapper. It will not double-wrap `window.fetch`.
+ * updates `path`, `paths`, `match`, `ttlMs`, and `debug` on the
+ * already-installed wrapper. It will not double-wrap `window.fetch`.
  */
 export function installSessionFetchDedupe(
 	options: SessionFetchDedupeOptions = {},
@@ -411,13 +500,13 @@ export function installSessionFetchDedupe(
 		};
 	}
 
-	const path = options.path ?? DEFAULT_PATH;
+	const paths = resolvePaths(options);
 	const ttlMs = options.ttlMs ?? DEFAULT_TTL_MS;
 	const debug = options.debug ?? false;
 	const match = options.match ?? null;
 
 	if (state) {
-		state.path = path;
+		state.paths = paths;
 		state.match = match;
 		state.ttlMs = ttlMs;
 		state.debug = debug;
@@ -425,13 +514,14 @@ export function installSessionFetchDedupe(
 	}
 
 	const installed: InstallState = {
-		path,
+		paths,
 		match,
 		ttlMs,
 		debug,
-		cached: null,
-		inflight: null,
+		cached: new Map(),
+		inflight: new Map(),
 		cacheGeneration: 0,
+		stats: { ...EMPTY_STATS },
 		originalFetch: window.fetch.bind(window),
 	};
 	state = installed;
@@ -448,9 +538,15 @@ export function installSessionFetchDedupe(
 			return state.originalFetch(input, init);
 		}
 
+		const requestUrl = resolveRequestUrl(input);
+		if (!requestUrl) {
+			return state.originalFetch(input, init);
+		}
+		const cacheKey = buildCacheKey(requestUrl);
+
 		if (callerWantsFresh(input, init)) {
 			logDebug(state, "caller requested fresh; bypassing dedupe", {
-				path: state.path,
+				paths: state.paths,
 			});
 			return state.originalFetch(input, init);
 		}
@@ -460,19 +556,34 @@ export function installSessionFetchDedupe(
 			throw makeAbortError(callerSignal);
 		}
 
-		if (state.cached && Date.now() - state.cached.at < state.ttlMs) {
-			logDebug(state, "serving cached response", {
-				path: state.path,
-				ageMs: Date.now() - state.cached.at,
-			});
-			return buildResponseFromCache(state.cached);
+		const cachedEntry = state.cached.get(cacheKey);
+		if (cachedEntry) {
+			if (Date.now() - cachedEntry.at < state.ttlMs) {
+				state.stats.hits += 1;
+				logDebug(state, "serving cached response", {
+					paths: state.paths,
+					cacheKey,
+					ageMs: Date.now() - cachedEntry.at,
+				});
+				return buildResponseFromCache(cachedEntry);
+			}
+			// Expired — remove so the Map cannot grow without bound as keys
+			// churn (e.g. many query strings) or paths change between installs.
+			state.cached.delete(cacheKey);
 		}
 
-		if (state.inflight) {
-			logDebug(state, "joining in-flight request", { path: state.path });
-			const shared = await awaitWithSignal(state.inflight, callerSignal);
+		const inflight = state.inflight.get(cacheKey);
+		if (inflight) {
+			state.stats.coalesced += 1;
+			logDebug(state, "joining in-flight request", {
+				paths: state.paths,
+				cacheKey,
+			});
+			const shared = await awaitWithSignal(inflight, callerSignal);
 			return shared.clone();
 		}
+
+		state.stats.misses += 1;
 
 		const [upstreamUrl, upstreamInit] = makeDetachedCall(input, init);
 		const upstreamPromise = state.originalFetch(upstreamUrl, upstreamInit);
@@ -497,7 +608,7 @@ export function installSessionFetchDedupe(
 				response.ok
 			) {
 				try {
-					state.cached = await captureResponse(response);
+					state.cached.set(cacheKey, await captureResponse(response));
 				} catch (error) {
 					// Body unreadable or already consumed; skip caching this
 					// round. Very unlikely for JSON session responses.
@@ -513,15 +624,15 @@ export function installSessionFetchDedupe(
 			return response;
 		});
 
-		state.inflight = sharedPromise;
+		state.inflight.set(cacheKey, sharedPromise);
 		sharedPromise
 			.catch(() => {
 				// Swallow so we don't trigger an unhandled rejection when
 				// the initiating caller has aborted and no one else joined.
 			})
 			.finally(() => {
-				if (state && state.inflight === sharedPromise) {
-					state.inflight = null;
+				if (state && state.inflight.get(cacheKey) === sharedPromise) {
+					state.inflight.delete(cacheKey);
 				}
 			});
 
@@ -573,15 +684,32 @@ function createUninstaller(installed: InstallState): () => void {
 export function clearSessionCache(): void {
 	if (typeof window === "undefined") return;
 	if (!state) return;
-	state.cached = null;
+	state.cached.clear();
+	state.stats.cacheClears += 1;
 	// Bump the generation so any request currently in flight refuses to
-	// repopulate the cache on resolve. Null out the inflight pointer so
-	// callers arriving after invalidation start a fresh upstream request
-	// rather than joining onto a soon-to-be-discarded one. Callers
-	// already joined to the old shared promise still receive its
-	// response — we just don't let it reach the cache.
+	// repopulate the cache on resolve. Clear the inflight map so callers
+	// arriving after invalidation start a fresh upstream request rather
+	// than joining onto a soon-to-be-discarded one. Callers already
+	// joined to the old shared promise still receive its response — we
+	// just don't let it reach the cache.
 	state.cacheGeneration += 1;
-	state.inflight = null;
+	state.inflight.clear();
+}
+
+/**
+ * Returns a snapshot of dedupe counters, or zeroed stats when the wrapper is
+ * not installed or when called on the server.
+ *
+ * - **hits** — responses served from the TTL cache.
+ * - **misses** — new upstream fetches started (not joins).
+ * - **coalesced** — callers that awaited an existing in-flight promise.
+ * - **cacheClears** — {@link clearSessionCache} invocations while installed.
+ */
+export function getSessionFetchDedupeStats(): SessionFetchDedupeStats {
+	if (typeof window === "undefined" || !state) {
+		return { ...EMPTY_STATS };
+	}
+	return { ...state.stats };
 }
 
 /** @internal Test-only helper to reset module state between tests. */

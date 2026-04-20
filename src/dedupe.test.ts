@@ -9,6 +9,7 @@ import {
 import {
 	__resetForTests,
 	clearSessionCache,
+	getSessionFetchDedupeStats,
 	installSessionFetchDedupe,
 } from "./dedupe.js";
 
@@ -510,6 +511,81 @@ describe("installSessionFetchDedupe", () => {
 		await window.fetch("/custom/session/route");
 
 		expect(upstream).toHaveBeenCalledTimes(1);
+	});
+
+	it("accepts paths: string[] and dedupes each URL independently", async () => {
+		const upstream = makeFetchMock([
+			() => jsonResponse({ user: { id: "a" } }),
+			() => jsonResponse({ user: { id: "b" } }),
+			() => jsonResponse({ user: { id: "a" } }),
+			() => jsonResponse({ user: { id: "b" } }),
+		]);
+		window.fetch = upstream as unknown as typeof fetch;
+
+		installSessionFetchDedupe({
+			paths: ["/api/auth/session", "/tenant/api/auth/session"],
+		});
+
+		await window.fetch("/api/auth/session");
+		await window.fetch("/api/auth/session");
+		await window.fetch("/tenant/api/auth/session");
+		await window.fetch("/tenant/api/auth/session");
+
+		expect(upstream).toHaveBeenCalledTimes(2);
+	});
+
+	it("getSessionFetchDedupeStats tracks hits, misses, and cacheClears", async () => {
+		expect(getSessionFetchDedupeStats()).toEqual({
+			hits: 0,
+			misses: 0,
+			coalesced: 0,
+			cacheClears: 0,
+		});
+
+		const upstream = makeFetchMock([
+			() => jsonResponse({ user: { id: "1" } }),
+			() => jsonResponse({ user: { id: "2" } }),
+		]);
+		window.fetch = upstream as unknown as typeof fetch;
+
+		installSessionFetchDedupe();
+
+		await window.fetch("/api/auth/session");
+		expect(getSessionFetchDedupeStats().misses).toBe(1);
+		expect(getSessionFetchDedupeStats().hits).toBe(0);
+
+		await window.fetch("/api/auth/session");
+		expect(getSessionFetchDedupeStats().hits).toBe(1);
+
+		clearSessionCache();
+		expect(getSessionFetchDedupeStats().cacheClears).toBe(1);
+
+		await window.fetch("/api/auth/session");
+		expect(getSessionFetchDedupeStats().misses).toBe(2);
+	});
+
+	it("getSessionFetchDedupeStats increments coalesced for joined in-flight calls", async () => {
+		let resolveUpstream!: (r: Response) => void;
+		const upstream = vi.fn(
+			() =>
+				new Promise<Response>((resolve) => {
+					resolveUpstream = resolve;
+				}),
+		);
+		window.fetch = upstream as unknown as typeof fetch;
+
+		installSessionFetchDedupe();
+
+		const p1 = window.fetch("/api/auth/session");
+		const p2 = window.fetch("/api/auth/session");
+		resolveUpstream(jsonResponse({ user: { id: "1" } }));
+
+		await Promise.all([p1, p2]);
+
+		expect(getSessionFetchDedupeStats()).toMatchObject({
+			misses: 1,
+			coalesced: 1,
+		});
 	});
 
 });

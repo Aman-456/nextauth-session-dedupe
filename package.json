@@ -1,6 +1,6 @@
 {
 	"name": "nextauth-session-dedupe",
-	"version": "0.2.0",
+	"version": "0.3.0",
 	"description": "Drop-in fix for NextAuth v5 / Auth.js firing duplicate GET /api/auth/session requests on every page load. Dedupes at the fetch layer with a short TTL cache and in-flight promise coalescing.",
 	"keywords": [
 		"nextauth",

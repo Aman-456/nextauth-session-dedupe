@@ -11,6 +11,7 @@
 - Supports cross-origin auth endpoints and custom matchers
 - Honors explicit cache-bypass (`cache: "no-store"` / `"reload"` / `"no-cache"`, `Cache-Control: no-cache/no-store`)
 - Explicit `clearSessionCache()` for post-`signOut()` / `signIn()` invalidation
+- Optional `paths: string[]` and `getSessionFetchDedupeStats()` (v0.3.0)
 - SSR-safe: no-op on the server; never patches `globalThis.fetch` in Node
 - ESM + CJS, with full TypeScript types
 - Install once at module scope; forget about it
@@ -152,10 +153,22 @@ In DevTools → Network, with throttling off, you should see exactly **one** `GE
 
 | Option    | Type                                       | Default               | Notes                                                                                                                                                                                                                                                                                 |
 | --------- | ------------------------------------------ | --------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `path`    | `string`                                   | `/api/auth/session`   | Pathname matched with `endsWith` — apps with a `basePath` (e.g. `/my-app/api/auth/session`) work without extra config. Pass an absolute URL (`https://auth.example.com/api/auth/session`) to dedupe a **cross-origin** session endpoint. Ignored when `match` is provided.            |
+| `path`    | `string`                                   | `/api/auth/session`   | Pathname matched with `endsWith` — apps with a `basePath` (e.g. `/my-app/api/auth/session`) work without extra config. Pass an absolute URL (`https://auth.example.com/api/auth/session`) to dedupe a **cross-origin** session endpoint. Ignored when `match` is provided, or when `paths` is non-empty. |
+| `paths`   | `string[]`                                 | —                     | **(v0.3.0+)** Multiple patterns with the same rules as `path`. When non-empty, takes precedence over `path`. Each distinct request URL gets its own TTL cache and in-flight slot — responses are not shared across URLs.                                                                |
 | `match`   | `(ctx) => boolean`                         | —                     | Custom matcher. Receives `{ url: URL, method: string, sameOrigin: boolean }` and returns `true` to dedupe. Fully replaces `path`. Non-GET requests are always passed through regardless.                                                                                              |
 | `ttlMs`   | `number`                                   | `1500`                | How long a successful response is reused. Short on purpose — just long enough to absorb the BroadcastChannel echo and React Strict Mode double-mounts.                                                                                                                                |
 | `debug`   | `boolean`                                  | `false`               | When `true`, logs a `console.debug` every time a request is served from cache, joined onto an in-flight promise, or bypassed because the caller opted out of caching.                                                                                                                 |
+
+### Observability (v0.3.0+)
+
+`getSessionFetchDedupeStats()` returns a snapshot of `{ hits, misses, coalesced, cacheClears }`:
+
+- **hits** — responses served from the in-memory TTL cache  
+- **misses** — new upstream fetches started (not joins)  
+- **coalesced** — callers that awaited an existing in-flight request  
+- **cacheClears** — how many times `clearSessionCache()` ran while installed  
+
+Returns all zeros on the server or when the wrapper is not installed.
 
 ## How it works
 
@@ -164,9 +177,9 @@ On `window.fetch(input, init)`:
 1. If the request isn't a `GET` matched by `path` / `match`, pass through untouched.
 2. If the caller opted out of caching (`cache: "no-store" | "reload" | "no-cache"` or a `Cache-Control: no-cache/no-store` request header), pass through untouched.
 3. If the caller's `AbortSignal` is already aborted, reject immediately with an `AbortError` (matching native `fetch`).
-4. If a successful response is in the cache and younger than `ttlMs`, return a fresh `Response` built from the cached body.
-5. If a network request is already in flight for this path, await the shared promise and return a `.clone()`. Each caller's `AbortSignal` is honored individually — aborting one caller does **not** cancel the shared upstream request or affect other joined callers.
-6. Otherwise, issue the real request, store the shared promise as the in-flight one, buffer the body on success, and return the response.
+4. If a successful response for this **exact request URL** (`origin` + `pathname` + `search`) is in the cache and younger than `ttlMs`, return a fresh `Response` built from the cached body.
+5. If a network request is already in flight for that same URL key, await the shared promise and return a `.clone()`. Each caller's `AbortSignal` is honored individually — aborting one caller does **not** cancel the shared upstream request or affect other joined callers.
+6. Otherwise, issue the real request, store the shared promise in the per-URL in-flight map, buffer the body on success, and return the response.
 
 Errors (`response.ok === false`) are not cached, so transient failures re-hit the network on the next attempt.
 
@@ -233,7 +246,7 @@ Note: if a session fetch was **already in flight** at the moment you call `clear
 
 ### Is it safe to call `installSessionFetchDedupe()` more than once?
 
-Yes. The second and subsequent calls only refresh `path`, `ttlMs`, and `debug` on the existing wrapper. They do **not** re-wrap `window.fetch`.
+Yes. The second and subsequent calls only refresh `path`, `paths`, `match`, `ttlMs`, and `debug` on the existing wrapper. They do **not** re-wrap `window.fetch`.
 
 ### Can I uninstall?
 
