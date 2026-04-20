@@ -4,46 +4,6 @@
 
 **Defaults target Auth.js / NextAuth:** `path` is `/api/auth/session`. The most common motivation is NextAuth v5 `SessionProvider` firing **two** session fetches on mount (BroadcastChannel echo); this fixes that without monkey-patching NextAuth. **Any** duplicate `fetch` pattern to a configured URL benefits — use `path`, `paths`, or `match` for your routes.
 
-- Zero dependencies
-- Works with `next-auth@5.x` / `@auth/*` session clients **and** other libraries that duplicate GETs to the same URL
-- Tiny (~2 KB min+gzip)
-- Safe with `AbortSignal`: one caller's abort never kills the shared request or other joined callers
-- Supports cross-origin auth endpoints and custom matchers
-- Honors explicit cache-bypass (`cache: "no-store"` / `"reload"` / `"no-cache"`, `Cache-Control: no-cache/no-store`)
-- Explicit `clearCoalescerCache()` for post-`signOut()` / `signIn()` invalidation
-- Optional `paths: string[]` and `getCoalescerStats()`
-- SSR-safe: no-op on the server; never patches `globalThis.fetch` in Node
-- ESM + CJS, with full TypeScript types
-- Install once at module scope; forget about it
-
-## Migrating from `nextauth-session-dedupe`
-
-Published as **`nextauth-session-dedupe`** through v0.3.0. **`fetch-coalescer` v1.0.0** changes the package name and uses generic API identifiers (same behavior).
-
-**1. Package**
-
-```bash
-npm uninstall nextauth-session-dedupe
-npm install fetch-coalescer
-```
-
-**2. Renames** (replace in your codebase):
-
-| Before | After |
-| --- | --- |
-| `installSessionFetchDedupe` | `installFetchCoalescer` |
-| `clearSessionCache` | `clearCoalescerCache` |
-| `getSessionFetchDedupeStats` | `getCoalescerStats` |
-| `SessionFetchDedupeOptions` | `FetchCoalescerOptions` |
-| `SessionFetchDedupeStats` | `CoalescerStats` |
-| `SessionMatchContext` | `CoalescerMatchContext` |
-
-After you publish `fetch-coalescer`, deprecate the old name (from an account that owns the package):
-
-```bash
-npm deprecate nextauth-session-dedupe@latest "Renamed to fetch-coalescer. Use: npm install fetch-coalescer"
-```
-
 ## Why this exists (NextAuth / Auth.js)
 
 NextAuth v5's `SessionProvider` does this on mount:
@@ -87,6 +47,43 @@ if (typeof window !== "undefined") {
 	});
 }
 ```
+
+### Generic examples (non-NextAuth)
+
+These examples show how to use `fetch-coalescer` for any duplicate-GET pattern.
+
+#### 1) Dedupe a couple of endpoints
+
+```ts
+import { installFetchCoalescer } from "fetch-coalescer";
+
+installFetchCoalescer({
+	paths: ["/api/me", "/api/feature-flags"],
+	ttlMs: 300,
+});
+```
+
+#### 2) Custom matcher
+
+```ts
+import { installFetchCoalescer } from "fetch-coalescer";
+
+installFetchCoalescer({
+	match: ({ url, sameOrigin }) =>
+		sameOrigin && url.pathname.startsWith("/api/") && url.searchParams.has("dedupe"),
+});
+```
+
+#### 3) Stats + explicit invalidation
+
+```ts
+import { clearCoalescerCache, getCoalescerStats } from "fetch-coalescer";
+
+console.log(getCoalescerStats());
+clearCoalescerCache();
+```
+
+More examples: [`docs/EXAMPLES.md`](./docs/EXAMPLES.md)
 
 ### Full Next.js App Router example
 
@@ -291,3 +288,45 @@ You can, but it forces your root layout to be dynamic (`await auth()` there call
 ## License
 
 MIT
+
+## Key features
+
+- Zero dependencies
+- Works with `next-auth@5.x` / `@auth/*` session clients **and** other libraries that duplicate GETs to the same URL
+- Tiny (~2 KB min+gzip)
+- Safe with `AbortSignal`: one caller's abort never kills the shared request or other joined callers
+- Supports cross-origin auth endpoints and custom matchers
+- Honors explicit cache-bypass (`cache: "no-store"` / `"reload"` / `"no-cache"`, `Cache-Control: no-cache/no-store`)
+- Explicit `clearCoalescerCache()` for post-`signOut()` / `signIn()` invalidation
+- Optional `paths: string[]` and `getCoalescerStats()`
+- SSR-safe: no-op on the server; never patches `globalThis.fetch` in Node
+- ESM + CJS, with full TypeScript types
+- Install once at module scope; forget about it
+
+## Migrating from `nextauth-session-dedupe`
+
+Published as **`nextauth-session-dedupe`** through v0.3.0. **`fetch-coalescer` v1.0.0** changes the package name and uses generic API identifiers (same behavior).
+
+**1. Package**
+
+```bash
+npm uninstall nextauth-session-dedupe
+npm install fetch-coalescer
+```
+
+**2. Renames** (replace in your codebase):
+
+| Before | After |
+| --- | --- |
+| `installSessionFetchDedupe` | `installFetchCoalescer` |
+| `clearSessionCache` | `clearCoalescerCache` |
+| `getSessionFetchDedupeStats` | `getCoalescerStats` |
+| `SessionFetchDedupeOptions` | `FetchCoalescerOptions` |
+| `SessionFetchDedupeStats` | `CoalescerStats` |
+| `SessionMatchContext` | `CoalescerMatchContext` |
+
+Deprecate the old name:
+
+```bash
+npm deprecate nextauth-session-dedupe@"*" "Renamed to fetch-coalescer. Use: npm install fetch-coalescer"
+```
